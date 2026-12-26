@@ -83,7 +83,9 @@ export function BatterySettings({ link, st }) {
     setCal(r.data);
   };
   const anchor = data.anchor || null;
-  const energy = b.energy || null;
+  // 清零的回执先带着新 session；SSE 可能还停在上一会话。只认会话号更大的那份，平手用 st 的新鲜值。
+  const energy = [b.energy, data.energy].filter(Boolean)
+    .reduce((best, cur) => (!best || (cur.session ?? 0) > (best.session ?? 0) ? cur : best), null);
   const batteryAct = async (op) => {                 // 满电锚点声明 / 撤销、能耗清零：都走 battery.op，返回整份 payload
     setBusy(true);
     setMsg(null);
@@ -183,6 +185,9 @@ export function BatterySettings({ link, st }) {
         <div class="note">只算舵机总线：电池电压 × 15 颗舵机电流和（主程序的 servo_w）；不含主板、摄像头等其他用电，不是整机续航。开着网页主程序才推状态，采样中断的时段不算进去。
           ${energy.gaps ? tr`已中断 ${energy.gaps} 次，缺 ${energy.missing_s} 秒，累计偏低。` : tr('本次采样连续。')}</div>
         <div class="cal"><button class="btn" type="button" disabled=${busy} onClick=${() => batteryAct('energy_reset')}>清零本次统计</button></div>`
+      : energy && energy.session > 1 ? html`
+        <div class="now">本次统计已清零，等待带功率遥测的新帧……</div>
+        <div class="note">只统计舵机总线，不含主板、摄像头等其他用电，不是整机续航。主程序再次上报舵机总线功率后从 0 重新累计；断流或不带功率的帧不计入。</div>`
       : html`<div class="now">主程序还没上报舵机总线功率（需要带 robot.state.power 的新版 robotd，开着网页时才推送）。这里只统计舵机总线，不含主板、摄像头等其他用电，不是整机续航。</div>`}
     </div>
 

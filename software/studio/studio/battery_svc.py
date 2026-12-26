@@ -30,6 +30,7 @@ class BatteryService:
         self.anchor = B.load_anchor(state_dir)      # 只认用户声明过的满电锚点；没有就是 None
         self.est.set_anchor(self.anchor)
         self.energy = ServoEnergy()                 # 舵机总线电能（只读 robot.state.power.servo_w）
+        self._energy_frame_at = None               # 已经计入 / 处理过的 robot.state 帧时间
         self.names = None
         self.errors = 0
         if speed is None:
@@ -124,12 +125,17 @@ class BatteryService:
         return events
 
     def _feed_energy(self, now):
-        """每拍看一眼 robot.state.power.servo_w；没有遥测（旧主程序、没在推流、没有 power 字段）就不喂。"""
-        st_age = self.rd.state.age(now)
-        st = self.rd.state.value if st_age is not None and st_age <= MAX_AGE["state"] else None
-        power = st.get("power") if isinstance(st, dict) else None
-        w = power.get("servo_w") if isinstance(power, dict) else None
-        self.energy.feed(now, w if B._num(w) and w >= 0 else None)
+        """只把尚未处理过的新鲜 robot.state 帧交给能耗；同一帧反复读缓存不重复积分。"""
+        sample = self.rd.state
+        st_age = sample.age(now)
+        st = sample.value if st_age is not None and st_age <= MAX_AGE["state"] else None
+        if isinstance(st, dict) and sample.at is not None and sample.at != self._energy_frame_at:
+            self._energy_frame_at = sample.at
+            power = st.get("power")
+            w = power.get("servo_w") if isinstance(power, dict) else None
+            self.energy.feed(sample.at, w if B._num(w) and w >= 0 else None)
+        else:
+            self.energy.feed(now, None)
 
     def view(self, now=None):
         """summarize 用（每秒 10 次 × 每个页面）：只读内存，不算新样本。"""
@@ -208,12 +214,17 @@ class BatteryService:
             return dict(self._payload(), ok=True, reason="已撤销满电锚点：回到通用查表")
         if op == "energy_reset":
             self.energy.reset()
+            self._energy_frame_at = self.rd.state.at   # 清零前缓存的旧帧不带进新会话
             self.log.info("舵机总线能耗统计已清零", cat=B.LOG_CAT, raw=f"by={by}")
             return dict(self._payload(), ok=True, reason="已清零本次舵机总线能耗统计")
         raise ValueError(f"不认识的电池操作：{op}")
 
     def _payload(self):
+        anchor = None
+        if self.anchor:
+            anchor = dict(self.anchor)
+            anchor["offset_pct"] = round(B.anchor_offset(anchor, self.settings["cal_offset_v"]), 1)
         return {"settings": dict(self.settings), "defaults": dict(B.DEFAULTS), "ranges": {k: list(v) for k, v in B.RANGES.items()},
                 "presets": dict(B.PRESETS), "path": B.settings_path(self.state_dir),
-                "anchor": dict(self.anchor) if self.anchor else None,
+                "anchor": anchor,
                 "energy": self.energy.view(time.monotonic())}

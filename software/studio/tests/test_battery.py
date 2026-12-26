@@ -633,7 +633,9 @@ class AccuracyContractTest(unittest.TestCase):
         v = e.view(t)
         self.assertEqual(e.shown, rest_shown)                 # 5 分钟窗口里还有静置段：带载读数不能盖过
         self.assertEqual(v["basis"]["cls"], "rest")
-        self.assertFalse(v["rough"])
+        self.assertEqual(v["cls"], "light")                    # 有静置基线，但舵机此刻在带载
+        self.assertTrue(v["rough"])                            # 呈现必须标粗估，不能冒充静置读数
+        self.assertIn("带载粗估", "\n".join(v["detail"]))
         t, _ = run(e, hold(7.70, "light", 260), t0=t + 1)     # 静置段过了 5 分钟窗口才轮到带载段
         v = e.view(t)
         self.assertEqual(v["mode"], "calm")
@@ -693,6 +695,29 @@ class AnchorTest(unittest.TestCase):
         t, _ = run(e, hold(8.00, "light", 40))
         self.assertFalse(e.declare_full(t)["ok"])
         self.assertIn("卸力静置", e.declare_full(t)["reason"])
+
+    def test_recalibration_keeps_anchor_reading_at_full_without_edit_anchor_file(self):
+        e = B.Estimator()
+        t, _ = run(e, hold(8.00, "rest", 40))
+        declared = e.declare_full(t)
+        self.assertTrue(declared["ok"], declared)
+        e.set_anchor(declared["anchor"])
+        old_offset = e.anchor["offset_pct"]
+        uncal = dict(e.settings)
+        e.set_settings({**uncal, "cal_offset_v": -0.10})       # 只改读数校准，锚点原始记录不动
+        self.assertEqual(e.anchor["offset_pct"], old_offset)
+        expected = 100.0 - B.soc_from_pack(7.90)
+        self.assertGreater(expected, old_offset)              # 表压变低：有效偏移要抬高
+        self.assertLess(B.soc_from_pack(7.90) + old_offset, 100)   # 沿用旧偏移只有 93%，掉出 100%
+        t, _ = run(e, hold(8.00, "rest", 3), t0=t + 1)
+        v = e.view(t)
+        self.assertEqual(v["pct"], 100)                        # 同一格电池的满电声明仍然满电
+        self.assertAlmostEqual(v["anchor_pct"], expected, delta=0.15)
+        self.assertAlmostEqual(v["anchor"]["offset_pct"], expected, delta=0.15)
+        e.set_settings(uncal)                                 # 校准改回来：有效偏移也回到原值
+        t, _ = run(e, hold(8.00, "rest", 3), t0=t + 1)
+        self.assertEqual(e.view(t)["pct"], 100)
+        self.assertAlmostEqual(e.view(t)["anchor_pct"], old_offset, places=1)
 
 
 if __name__ == "__main__":

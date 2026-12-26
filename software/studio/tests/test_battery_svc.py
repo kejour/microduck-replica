@@ -329,6 +329,75 @@ class EnhancementServiceTest(Base):
         self.assertEqual(s.energy.state()["wh"], 0.0)
         self.assertFalse(s.view(t + 10)["energy"]["available"])
 
+    def test_energy_counts_each_state_frame_once_and_reports_one_open_gap(self):
+        s = self.svc()
+        t = time.monotonic()
+        set_sample(self.rd.state, {"power": {"servo_w": 3.6}}, t)
+        s.tick(t)
+        for k in range(1, 3):                                  # 缓存帧仍新鲜，但已不是新帧
+            s.tick(t + k * 0.1)
+        en = s.view(t + 0.2)["energy"]
+        self.assertEqual(en["wh"], 0.0)                        # 重复读同一帧不积分
+        self.assertEqual(en["span_s"], 0)
+        self.assertEqual(en["samples"], 1)
+        self.assertIsNone(en["w"])                             # 无新帧，实时值立即留空，不继续报旧功率
+        self.assertEqual(en["gaps"], 1)
+        set_sample(self.rd.state, {"power": {"servo_w": 3.6}}, t + 1)
+        s.tick(t + 1)                                          # 中间缺拍过：这段补缺口，不拿旧功率补积分
+        en = s.view(t + 1)["energy"]
+        self.assertEqual(en["wh"], 0.0)
+        self.assertEqual(en["span_s"], 0)
+        self.assertEqual(en["gaps"], 1)
+        self.assertEqual(en["missing_s"], 1)
+        for k in (2, 3):                                       # 此后每拍都有新帧：正常积分
+            set_sample(self.rd.state, {"power": {"servo_w": 3.6}}, t + k)
+            s.tick(t + k)
+        en = s.view(t + 3)["energy"]
+        self.assertAlmostEqual(en["wh"], 3.6 * 2 / 3600.0, places=8)
+        self.assertEqual(en["span_s"], 2)
+        self.assertTrue(en["available"])
+        for k in (0.2, 0.3, 0.4):                              # 同一末帧再读三次，不许再加功
+            s.tick(t + 3 + k)
+        en = s.view(t + 6)["energy"]
+        self.assertAlmostEqual(en["wh"], 3.6 * 2 / 3600.0, places=8)
+        self.assertEqual(en["span_s"], 2)
+        self.assertIsNone(en["w"])
+        self.assertEqual(en["gaps"], 2)                        # 一个已关闭的缺拍 + 当前一个开放缺口
+        self.assertEqual(en["missing_s"], 4)
+        # 清零后旧缓存不得带进新会话；下一帧新遥测才从 0 起步。
+        r = self.run_op(s, {"op": "energy_reset"})
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["energy"]["session"], 2)
+        self.assertFalse(r["energy"]["available"])
+        s.tick(t + 6.1)
+        self.assertFalse(s.view(t + 6.1)["energy"]["available"])
+        set_sample(self.rd.state, {"power": {"servo_w": 3.6}}, t + 7)
+        s.tick(t + 7)
+        en = s.view(t + 7)["energy"]
+        self.assertEqual(en["session"], 2)
+        self.assertTrue(en["available"])
+        self.assertEqual(en["wh"], 0.0)
+        self.assertEqual(en["gaps"], 0)
+        for k in (0.1, 0.2, 0.3):
+            s.tick(t + 7 + k)
+        en = s.view(t + 7.3)["energy"]
+        self.assertEqual(en["wh"], 0.0)
+        self.assertEqual(en["samples"], 1)                     # 只有清零后的那一帧新样本
+
+    def test_anchor_payload_uses_effective_offset_after_recalibration(self):
+        s = self.svc()
+        self.feed_bus(s, 8.00, 40, t0=time.monotonic() - 45, torque=False)
+        r = self.run_op(s, {"op": "anchor_set"})
+        self.assertTrue(r["ok"], r)
+        stored = s.anchor["offset_pct"]
+        values = dict(s.settings, cal_offset_v=-0.10)
+        r = self.run_op(s, {"op": "set", "values": values})
+        self.assertEqual(r["settings"]["cal_offset_v"], -0.10)
+        expected = 100.0 - B.soc_from_pack(7.90)
+        self.assertEqual(s.anchor["offset_pct"], stored)       # 文件里的原始声明值不被校准改写
+        self.assertAlmostEqual(r["anchor"]["offset_pct"], expected, delta=0.15)
+        self.assertAlmostEqual(r["anchor"]["offset_pct"], stored + 7.0, delta=0.3)  # 校准 -0.10 V，表压低约 7 个点
+
 
 class FakeRobotdBatteryTest(unittest.TestCase):
     def call(self, f, method, params=None):

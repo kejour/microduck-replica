@@ -111,7 +111,7 @@ await waitFor(`!document.querySelector('.bat-pop')`, '按 Esc 收起');
 // ---- 3. 读不到 → 重新起步「估算中」 ----
 await fakeSet({ battery: { gone: true } });
 await waitFor(mode('no_data'), '读不到电压', 8000);
-out.steps.nodata = { text: await cellText() };
+out.steps.nodata = { text: await cellText(), mode: await js(`document.querySelector('.bat-cell').dataset.mode`) };
 await shot('battery-nodata.png', '.band');
 await fakeSet({ battery: { gone: false, v: 7.40 } });
 await waitFor(mode('estimating'), '估算中', 8000, 40);

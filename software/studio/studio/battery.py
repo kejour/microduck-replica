@@ -370,6 +370,22 @@ def clear_anchor(state_dir):
         raise SettingsError(f"满电锚点撤不掉：{type(e).__name__}: {e}") from None
 
 
+def anchor_offset(anchor, cal_offset_v):
+    """当前校准下锚点对应的百分点偏移。
+
+    锚点记的是「那一刻的原始读数就是满电」；校准改变后，同一原始读数在当前查表口径下
+    仍应对应 100%，所以偏移随校准重新换算。未改校准时保留声明时记下的原值。
+    """
+    if not isinstance(anchor, dict):
+        return 0.0
+    volts, stored_cal = anchor.get("volts"), anchor.get("cal_offset_v")
+    if _num(volts) and _num(stored_cal) and _num(cal_offset_v) and abs(float(stored_cal) - float(cal_offset_v)) > 1e-9:
+        base = soc_from_pack(float(volts) + float(cal_offset_v))
+        if base is not None:
+            return max(0.0, 100.0 - base)
+    return float(anchor.get("offset_pct", 0.0))
+
+
 # ---------------- 估算器 ----------------
 
 class _Latch:
@@ -458,8 +474,11 @@ class Estimator:
         """查表电量 + 满电锚点（只抬高显示百分点，最多 100%；不改电压与负载线）。"""
         p = soc_from_pack(vv)
         if p is not None and self.anchor:
-            p = min(100.0, max(0.0, p + self.anchor["offset_pct"]))
+            p = min(100.0, max(0.0, p + self._anchor_offset()))
         return p
+
+    def _anchor_offset(self):
+        return anchor_offset(self.anchor, self.off) if self.anchor else 0.0
 
     @property
     def off(self):
@@ -616,7 +635,7 @@ class Estimator:
             self.started_logged = True
             hint = f"按 2S 通用电压查表估的，不是实测电量；误差约 ±15%；读数校准 {self.off:+.2f} V"
             if self.anchor:
-                hint += f"；已套用满电锚点 +{self.anchor['offset_pct']:.1f} 个百分点（手动声明）"
+                hint += f"；已套用满电锚点 +{self._anchor_offset():.1f} 个百分点（手动声明）"
             events.append(_ev("info", f"电量估算起步：{self._basis_short()} → 约 {int(round(pct))}%",
                               hint=hint, ctx=self._ctx()))
         ref = self._ref_pct
@@ -655,7 +674,7 @@ class Estimator:
     def _ctx(self):
         return {"mode": self.mode, "pct": self.shown, "cls": self.current_cls(), "source": self.source,
                 "basis_v": round(self.est[1], 3) if self.est else None, "cal": self.off,
-                "anchor_pct": self.anchor["offset_pct"] if self.anchor else 0,
+                "anchor_pct": round(self._anchor_offset(), 1),
                 "calm_points": len(self.calm), "samples": len(self.samples)}
 
     def view(self, now, rd=None, names=None, shutdown=None):
@@ -694,9 +713,9 @@ class Estimator:
             "cls": cls,
             "why": why,
             "basis": basis,
-            "rough": bool(basis is not None and basis["rough"]),
-            "anchor": dict(self.anchor) if self.anchor else None,
-            "anchor_pct": self.anchor["offset_pct"] if self.anchor else 0,
+            "rough": bool(basis is not None and (basis["rough"] or cls != "rest")),
+            "anchor": dict(self.anchor, offset_pct=round(self._anchor_offset(), 1)) if self.anchor else None,
+            "anchor_pct": round(self._anchor_offset(), 1),
             "rd_volts": round(rd_v, 2) if rd_v is not None else None,
             "rd_pct": round(rd_pct) if rd_pct is not None else None,
             "spread": self._spread(names),
@@ -746,6 +765,9 @@ class Estimator:
                     lines.append("站着、坐着时舵机在用电，这是带载粗估（电压比卸力低，偏低）；卸力静置 30 秒以上最准")
                 elif c == "rest":
                     lines.append("有卸力静置段时优先用静置读数，任何带载读数都不会盖过它")
+                    if cls != "rest":
+                        lines.append("现在不是确认的卸力静置：电量仍沿用卸力静置基线，不按当前带载电压重算；"
+                                     "当前按带载粗估呈现，卸力静置 30 秒以上最准")
             else:
                 lines.append(f"最近 5 分钟一直没停下来：按走路时的电压 {vv:.2f} V（{cal}）粗估约 {pct:.0f}%。"
                              "走路会把电压拉低，所以偏低；停下站一会儿（30 秒）就会按站着的电压重估")
