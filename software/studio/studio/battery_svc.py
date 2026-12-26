@@ -12,6 +12,7 @@ import os
 import time
 
 from . import battery as B
+from .energy import ServoEnergy
 from .state import JOINT_CN, MAX_AGE
 
 TICK_S = 1.0
@@ -26,6 +27,9 @@ class BatteryService:
         self.rd, self.log, self.state_dir, self.servo, self.onboard = robotd, log, state_dir, servo, onboard
         self.settings = B.load_settings(state_dir, log)
         self.est = B.Estimator(self.settings)
+        self.anchor = B.load_anchor(state_dir)      # 只认用户声明过的满电锚点；没有就是 None
+        self.est.set_anchor(self.anchor)
+        self.energy = ServoEnergy()                 # 舵机总线电能（只读 robot.state.power.servo_w）
         self.names = None
         self.errors = 0
         if speed is None:
@@ -103,6 +107,7 @@ class BatteryService:
 
     def tick(self, now=None):
         now = time.monotonic() if now is None else now
+        self._feed_energy(now)
         s = self.sample(now)
         t = self.clock(now)
         if s is None:
@@ -118,6 +123,14 @@ class BatteryService:
         B.log_events(self.log, events)
         return events
 
+    def _feed_energy(self, now):
+        """每拍看一眼 robot.state.power.servo_w；没有遥测（旧主程序、没在推流、没有 power 字段）就不喂。"""
+        st_age = self.rd.state.age(now)
+        st = self.rd.state.value if st_age is not None and st_age <= MAX_AGE["state"] else None
+        power = st.get("power") if isinstance(st, dict) else None
+        w = power.get("servo_w") if isinstance(power, dict) else None
+        self.energy.feed(now, w if B._num(w) and w >= 0 else None)
+
     def view(self, now=None):
         """summarize 用（每秒 10 次 × 每个页面）：只读内存，不算新样本。"""
         now = time.monotonic() if now is None else now
@@ -125,7 +138,9 @@ class BatteryService:
         health = h.value if h.age(now) is not None and h.age(now) <= MAX_AGE["health"] else None
         rd = (health or {}).get("battery") if isinstance(health, dict) else None
         shutdown = getattr(self.onboard, "battery_shutdown", None) if self.onboard is not None else None
-        return self.est.view(self.clock(now), rd=rd, names=self.names, shutdown=shutdown)
+        v = self.est.view(self.clock(now), rd=rd, names=self.names, shutdown=shutdown)
+        v["energy"] = self.energy.view(now)
+        return v
 
     async def loop(self):
         while True:
@@ -169,8 +184,36 @@ class BatteryService:
             if r["ok"]:
                 self.log.info(f"「我量了电池电压」：{r['reason']}（还没存，等确认）", cat=B.LOG_CAT, raw=f"by={by}")
             return dict(r, current=self.settings["cal_offset_v"])
+        if op == "anchor_set":
+            r = self.est.declare_full(self.clock(), declared_at=time.time())
+            if not r["ok"]:
+                return dict(self._payload(), ok=False, reason=r["reason"])
+            try:
+                saved = B.save_anchor(self.state_dir, r["anchor"])
+            except B.SettingsError as e:
+                self.log.warn("满电锚点没存进去", cat=B.LOG_CAT, raw=str(e), hint="state 目录满了或者没权限")
+                return dict(self._payload(), ok=False, reason=str(e))
+            self.anchor = saved
+            self.est.set_anchor(saved)
+            self.log.info(f"「刚充满电」：{r['reason']}", cat=B.LOG_CAT, raw=f"by={by}")
+            return dict(self._payload(), ok=True, reason=r["reason"])
+        if op == "anchor_clear":
+            try:
+                B.clear_anchor(self.state_dir)
+            except B.SettingsError as e:
+                return dict(self._payload(), ok=False, reason=str(e))
+            self.anchor = None
+            self.est.set_anchor(None)
+            self.log.info("满电锚点已撤销：回到通用表", cat=B.LOG_CAT, raw=f"by={by}")
+            return dict(self._payload(), ok=True, reason="已撤销满电锚点：回到通用查表")
+        if op == "energy_reset":
+            self.energy.reset()
+            self.log.info("舵机总线能耗统计已清零", cat=B.LOG_CAT, raw=f"by={by}")
+            return dict(self._payload(), ok=True, reason="已清零本次舵机总线能耗统计")
         raise ValueError(f"不认识的电池操作：{op}")
 
     def _payload(self):
         return {"settings": dict(self.settings), "defaults": dict(B.DEFAULTS), "ranges": {k: list(v) for k, v in B.RANGES.items()},
-                "presets": dict(B.PRESETS), "path": B.settings_path(self.state_dir)}
+                "presets": dict(B.PRESETS), "path": B.settings_path(self.state_dir),
+                "anchor": dict(self.anchor) if self.anchor else None,
+                "energy": self.energy.view(time.monotonic())}

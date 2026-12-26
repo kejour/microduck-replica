@@ -204,6 +204,34 @@ await js(`document.querySelector('.bset input[value="2s_liion"]').click()`);
 await sleep(200);
 await clickBtn('保存');
 await waitFor(`/已保存/.test(document.querySelector('.bset').innerText)`, '改回 2S 锂电');
+
+// ---- 10. 满电锚点（用户声明）与舵机总线能耗（只读 robot.state.power.servo_w） ----
+await sleep(2600);                               // 20 倍速：等卸力静置满 30 秒、估算器起步
+out.steps.anchorBefore = { text: await js(`document.querySelector('.bset .now').textContent`) };
+if (!(await clickBtn('刚充满电'))) throw new Error('找不到「刚充满电（充电器判满）」按钮');
+await waitFor(`/满电锚点已记下|已记下满电锚点/.test(document.querySelector('.bset').innerText)`, '满电锚点声明');
+out.steps.anchor = { msg: await bmsg(), text: await js(`document.querySelector('.bset').innerText.replace(/\\s+/g, ' ')`) };
+await shot('settings-anchor.png', '.bset');
+await fakeSet({ power: { servo_w: 3.0, current_ma: 450.0 } });
+await waitFor(`/实时 3\\.00 W/.test(document.querySelector('.bset').innerText)`, '舵机总线能耗出现', 8000);
+await sleep(2600);
+out.steps.energy = { text: await js(`document.querySelector('.bset').innerText.replace(/\\s+/g, ' ')`) };
+await shot('settings-energy.png', '.bset');
+await open('#/');
+await waitFor(`!!document.querySelector('.bat-cell')`, '总览看能耗');
+await js(`document.querySelector('.bat-pop') || document.querySelector('.bat-hit').click()`);
+await waitFor(`!!document.querySelector('.bat-pop .bat-energy')`, '详情里的舵机总线能耗');
+out.steps.energyDetail = { text: await js(`document.querySelector('.bat-pop .bat-energy').innerText.replace(/\\s+/g, ' ')`) };
+await shot('battery-detail-energy.png', '.band', '.bat-pop');
+await open('#/settings');
+await waitFor(`!!document.querySelector('.bset input[name=bat-preset]')`, '回到设置页');
+await clickBtn('清零本次统计');
+await waitFor(`/已清零/.test(document.querySelector('.bset').innerText)`, '能耗清零');
+await waitFor(`/本次会话 0\\.0 mWh/.test(document.querySelector('.bset').innerText)`, '能耗归零', 8000);
+out.steps.energyReset = { msg: await bmsg(), text: await js(`document.querySelector('.bset').innerText.replace(/\\s+/g, ' ')`) };
+await clickBtn('撤销满电锚点');
+await waitFor(`/已撤销满电锚点/.test(document.querySelector('.bset').innerText)`, '撤销锚点');
+out.steps.anchorClear = { msg: await bmsg(), text: await js(`document.querySelector('.bset').innerText.replace(/\\s+/g, ' ')`) };
 out.logs = (await studioLogs()).filter((m) => /电量|电压|电池/.test(m)).slice(-40);
 
 process.stdout.write(JSON.stringify(out));

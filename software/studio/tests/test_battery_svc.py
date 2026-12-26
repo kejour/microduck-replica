@@ -273,6 +273,63 @@ class OpTest(Base):
         self.assertTrue(any("电池设置读不出来" in m for m in self.msgs()))
 
 
+class EnhancementServiceTest(Base):
+    """#2：满电锚点走服务持久化；舵机总线能耗只读 robot.state.power.servo_w。"""
+
+    def run_op(self, s, args):
+        return asyncio.run(s.handle(args, by="测试"))
+
+    def test_anchor_ops_persist_and_revoke(self):
+        s = self.svc()
+        r = self.run_op(s, {"op": "anchor_set"})
+        self.assertFalse(r["ok"])
+        self.assertIn("卸力静置", r["reason"])
+        self.feed_bus(s, 8.00, 40, t0=time.monotonic() - 45, torque=False)
+        r = self.run_op(s, {"op": "anchor_set"})
+        self.assertTrue(r["ok"], r)
+        self.assertAlmostEqual(r["anchor"]["volts"], 8.00, places=2)
+        self.assertAlmostEqual(r["anchor"]["offset_pct"], 23.0, delta=0.2)
+        self.assertTrue(os.path.exists(B.anchor_path(self.state)))
+        s2 = self.svc()                                       # 重新起 Studio：读回来
+        self.assertEqual(s2.anchor, s.anchor)
+        self.assertEqual(s2.est.anchor["offset_pct"], s.anchor["offset_pct"])
+        t = self.feed_bus(s, 8.00, 1, t0=time.monotonic(), torque=False)
+        self.assertEqual(s.view(t - 1)["pct"], 100)
+        r = self.run_op(s, {"op": "anchor_clear"})
+        self.assertTrue(r["ok"])
+        self.assertIsNone(r["anchor"])
+        self.assertFalse(os.path.exists(B.anchor_path(self.state)))
+        self.assertIsNone(self.svc().anchor)
+        t = self.feed_bus(s, 8.00, 1, t0=time.monotonic(), torque=False)
+        self.assertEqual(s.view(t - 1)["pct"], round(B.soc_from_pack(8.00)))
+
+    def test_energy_from_state_power(self):
+        s = self.svc()
+        t = time.monotonic()
+        for i in range(11):
+            now = t + i
+            set_sample(self.rd.bus, bus_with([7.62] * 15), now)
+            set_sample(self.rd.state, {"policy": "stand", "power": {"servo_w": 3.6, "current_ma": 480.0}}, now)
+            s.tick(now)
+        en = s.view(t + 10)["energy"]
+        self.assertTrue(en["available"])
+        self.assertAlmostEqual(en["w"], 3.6, places=3)
+        self.assertAlmostEqual(en["wh"], 3.6 * 10 / 3600.0, places=6)
+        self.assertAlmostEqual(en["avg_w"], 3.6, places=2)
+        self.assertEqual(en["missing_s"], 0)
+        self.assertEqual(en["span_s"], 10)
+        s2 = self.svc()                                       # 旧主程序没有 power 字段
+        for i in range(3):
+            now = t + i
+            set_sample(self.rd.state, {"policy": "stand"}, now)
+            s2.tick(now)
+        self.assertFalse(s2.view(t + 2)["energy"]["available"])
+        r = self.run_op(s, {"op": "energy_reset"})
+        self.assertTrue(r["ok"])
+        self.assertEqual(s.energy.state()["wh"], 0.0)
+        self.assertFalse(s.view(t + 10)["energy"]["available"])
+
+
 class FakeRobotdBatteryTest(unittest.TestCase):
     def call(self, f, method, params=None):
         return asyncio.run(f.dispatch(method, params or {}))[0]

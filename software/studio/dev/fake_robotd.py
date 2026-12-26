@@ -171,6 +171,7 @@ class FakeRobotd:
         self.record = open(record, "a", encoding="utf-8") if record else None   # noqa: SIM115 —— 进程活多久开多久
         self.battery = None                   # 电池剧本（fake.set battery）；None = 回放录的那份电压
         self._bat_ema = None
+        self.power = None                     # 舵机总线功率遥测（fake.set power：{servo_w}；None = 不发 power 字段）
         self.roller_models = False            # 装没装轮滑模型（robot.setMode 切 roller 要它；fake.set roller_models）
         self.set_posture(posture)
 
@@ -421,6 +422,8 @@ class FakeRobotd:
             frame["targets"] = frame["joints"][:]
         if self.posture in ("policy", "sitting"):
             frame["move"] = {"applied": [0., 0., 0.], "requested": [0., 0., 0.], "limited_by": []}
+        if isinstance(self.power, dict) and "servo_w" in self.power:
+            frame["power"] = {"servo_w": self.power["servo_w"], "current_ma": self.power.get("current_ma", 0.0)}
         return frame
 
     def _shape(self, p):
@@ -696,6 +699,8 @@ class FakeRobotd:
                 self.control_features = params["control_features"] if isinstance(params["control_features"], dict) else None
             if "battery" in params:
                 self.set_battery(params["battery"] if isinstance(params["battery"], dict) else None)
+            if "power" in params:
+                self.power = params["power"] if isinstance(params["power"], dict) else None
             fake_tune.fake_set(self, params)           # 调参卡用的键（startup、servo_parameters、walk_profile……）
             if params.get("restart"):
                 # 模拟 robotd 重启（Studio 会重新 hello、重读标定）：先回话再断，别把这条控制连接也掐了

@@ -140,6 +140,25 @@ class BatteryE2E(unittest.TestCase):
         self.assertNotIn("主程序自己的算法", text)
         self.assertNotIn("放空了尽快充", text)
 
+    def test_anchor_and_energy(self):
+        a = self.step("anchor")
+        self.assertRegex(a["msg"], r"已记下满电锚点|满电锚点已记下")
+        self.assertIn("撤销满电锚点", a["text"])
+        e = self.step("energy")
+        self.assertIn("实时 3.00 W", e["text"])
+        self.assertRegex(e["text"], r"本次会话 \d+\.\d mWh")
+        self.assertIn("只算舵机总线", e["text"])
+        self.assertIn("本次采样连续", e["text"])
+        d = self.step("energyDetail")
+        self.assertIn("实时 3.00 W", d["text"])
+        self.assertIn("只算舵机总线（不含主板、摄像头等）", d["text"])
+        r = self.step("energyReset")
+        self.assertIn("已清零", r["msg"])
+        self.assertIn("本次会话 0.0 mWh", r["text"])
+        c = self.step("anchorClear")
+        self.assertIn("已撤销满电锚点", c["msg"])
+        self.assertIn("刚充满电（充电器判满）", c["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

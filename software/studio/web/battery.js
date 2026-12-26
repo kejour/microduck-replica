@@ -55,6 +55,9 @@ const CSS = `
 .bat-pop h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
 .bat-pop ul { margin: 0; padding-left: 18px; }
 .bat-pop li + li { margin-top: 2px; }
+.bat-pop .bat-energy { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--board-edge); }
+.bat-pop .bat-energy h4 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
+.bat-pop .bat-hint { font-size: 12px; color: var(--text-2); line-height: 1.5; }
 .bat-pop .bat-foot { margin-top: 8px; display: flex; justify-content: space-between; gap: 12px; }
 @media (max-width: 720px) { .bat-pop { left: 0; } }
 `;
@@ -66,6 +69,7 @@ if (!document.getElementById('bat-css')) {
 }
 
 const f2 = (v) => (typeof v === 'number' && isFinite(v) ? v.toFixed(2) : '—');
+const wh = (v) => (typeof v === 'number' && isFinite(v) ? (v < 0.01 ? `${(v * 1000).toFixed(1)} mWh` : `${v.toFixed(3)} Wh`) : '—');
 
 /** 小字一行：电压 · 怎么估的 */
 function smallLine(b) {
@@ -76,7 +80,8 @@ function smallLine(b) {
     return tr`${v}估算中${typeof b.estimating_left_s === 'number' ? tr`，${b.estimating_left_s} 秒` : ''}`;
   }
   if (b.mode === 'bench') return tr(b.why || '台架电源');         // 大字已经是电压了
-  return `${f2(b.volts)} V · ${tr(b.why) || ''}`;
+  const rough = b.rough && b.mode === 'calm' ? ` · ${tr('带载粗估')}` : '';   // load_rough 的 why 里已经写了粗估
+  return `${f2(b.volts)} V · ${tr(b.why) || ''}${rough}`;
 }
 
 /** 过红线 / 电压很低：从「没亮」到「亮」的那一下响一声（刚打开页面就已经亮着的不响） */
@@ -129,6 +134,12 @@ export function BatteryCell({ b }) {
     ${open ? html`<div class="bat-pop board" role="dialog" aria-label=${title}>
       <h3>${title}</h3>
       <ul>${(b.detail || [tr('还没有读数')]).map((line) => html`<li>${tr(line)}</li>`)}</ul>
+      ${b.energy && b.energy.available ? html`<div class="bat-energy">
+        <h4>舵机总线能耗</h4>
+        <div class="num">实时 ${f2(b.energy.w)} W · 本次会话 ${wh(b.energy.wh)} · 平均 ${f2(b.energy.avg_w)} W</div>
+        <div class="bat-hint">只算舵机总线（不含主板、摄像头等）：机器人主程序用电池电压 × 舵机电流和估的功率。
+          ${b.energy.gaps ? tr`采样中断过 ${b.energy.gaps} 次（缺 ${b.energy.missing_s} 秒），这段时间没算进去，累计偏低。` : tr('本次采样连续。')}</div>
+      </div>` : null}
       <div class="bat-foot"><a href="#/settings" onClick=${() => setOpen(false)}>电池设置 ›</a>
         <a href="#/logs" onClick=${() => setOpen(false)}>看日志</a></div>
     </div>` : null}
