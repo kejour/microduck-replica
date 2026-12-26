@@ -10,6 +10,7 @@ BATTERY_E2E_DIR=目录：日志、Edge 的 profile 放这里（默认临时目�
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -85,7 +86,10 @@ class BatteryE2E(unittest.TestCase):
         calm = self.step("calm")
         self.assertRegex(calm["text"], r"电池 (4[5-9]|50) % 7\.6\d V · 静置")       # 二号鸭那组：7.62 V → 约 48%
         self.assertNotIn("warn", calm["cls"])
-        self.assertIn("读不到电压", self.step("nodata")["text"])
+        nodata = self.step("nodata")
+        self.assertEqual(nodata["mode"], "no_data")
+        # 主程序可能仍有上一帧兜底读数；此时明确标注来源，而不是冒充新的估算值。
+        self.assertRegex(nodata["text"], r"读不到电压|主程序读数")
         self.assertIn("估算中", self.step("estimating")["text"])
         self.assertNotIn("电量", self.step("estimating")["todo"])                    # 估算中不出黄红（审查 B-R2）
         warn = self.step("warn")
@@ -139,6 +143,31 @@ class BatteryE2E(unittest.TestCase):
         self.assertIn("台架电源", text)
         self.assertNotIn("主程序自己的算法", text)
         self.assertNotIn("放空了尽快充", text)
+
+    def test_anchor_and_energy(self):
+        a = self.step("anchor")
+        self.assertRegex(a["msg"], r"已记下满电锚点|满电锚点已记下")
+        self.assertIn("撤销满电锚点", a["text"])
+        e = self.step("energy")
+        # 快进时统计拍可能落在两帧之间；没有新帧就应显示「—」，不能再拿旧缓存冒充实时。
+        self.assertRegex(e["text"], r"实时 (?:3\.00 W|— W)")
+        self.assertRegex(e["text"], r"本次会话 \d+\.\d mWh")
+        self.assertIn("只算舵机总线", e["text"])
+        # 20 倍速快进下主程序帧率低于统计拍的频率：缺拍要如实报中断，不能再自称连续。
+        self.assertRegex(e["text"], r"已中断 \d+ 次，缺 \d+ 秒")
+        self.assertNotIn("本次采样连续", e["text"])
+        self.assertEqual(len(re.findall(r"已中断 (\d+) 次", e["text"])), 1, "中断计数不应重复展示")
+        d = self.step("energyDetail")
+        self.assertRegex(d["text"], r"实时 (?:3\.00 W|— W)")
+        self.assertIn("只算舵机总线（不含主板、摄像头等）", d["text"])
+        self.assertRegex(d["text"], r"采样中断过 \d+ 次（缺 \d+ 秒）")
+        r = self.step("energyReset")
+        self.assertIn("已清零", r["msg"])
+        self.assertIn("本次会话 0.0 mWh", r["text"])
+        self.assertIn("本次采样连续", r["text"])
+        c = self.step("anchorClear")
+        self.assertIn("已撤销满电锚点", c["msg"])
+        self.assertIn("刚充满电（充电器判满）", c["text"])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import { loadMute, saveMute } from './battery.js';
 import { Stepper } from './stepper.js';
 
 const f2 = (v) => (typeof v === 'number' && isFinite(v) ? v.toFixed(2) : '—');
+const wh = (v) => (typeof v === 'number' && isFinite(v) ? (v < 0.01 ? `${(v * 1000).toFixed(1)} mWh` : `${v.toFixed(3)} Wh`) : '—');
 const sign = (v) => (typeof v === 'number' && isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : '—');
 const CLS = { rest: tr('卸力'), light: tr('站着 / 坐着'), heavy: tr('走路 / 做动作') };
 
@@ -28,6 +29,7 @@ const CSS = `
 .bset .msg.ok { color: var(--ok); }
 .bset .tips { margin: 0; padding-left: 18px; font-size: 13px; line-height: 1.65; color: var(--text-2); }
 .bset .cal { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bset .sect { border-top: 1px solid var(--board-edge); padding-top: 12px; display: flex; flex-direction: column; gap: 8px; }
 @media (max-width: 560px) { .bset .row { grid-template-columns: 1fr; } .bset .note { grid-column: 1; } }
 `;
 if (!document.getElementById('bset-css')) {
@@ -79,6 +81,23 @@ export function BatterySettings({ link, st }) {
     const r = await link.cmd('battery.op', { op: 'calibrate', measured_v: meter === '' ? null : v }, 8000);
     if (!r.ok) { setCal({ ok: false, reason: r.reason || r.error }); return; }
     setCal(r.data);
+  };
+  const anchor = data.anchor || null;
+  // 清零的回执先带着新 session；SSE 可能还停在上一会话。只认会话号更大的那份，平手用 st 的新鲜值。
+  const energy = [b.energy, data.energy].filter(Boolean)
+    .reduce((best, cur) => (!best || (cur.session ?? 0) > (best.session ?? 0) ? cur : best), null);
+  const batteryAct = async (op) => {                 // 满电锚点声明 / 撤销、能耗清零：都走 battery.op，返回整份 payload
+    setBusy(true);
+    setMsg(null);
+    const r = await link.cmd('battery.op', { op }, 8000);
+    setBusy(false);
+    const d = r.ok ? (r.data || {}) : {};
+    if (!r.ok || d.ok === false) {
+      setMsg({ kind: 'bad', text: tr(r.reason || r.error || d.reason || '没成功') });
+      return;
+    }
+    setData((prev) => ({ ...prev, anchor: d.anchor ?? null, energy: d.energy ?? prev.energy }));
+    setMsg({ kind: 'ok', text: tr(d.reason || '已生效') });
   };
 
   const now = b.mode === 'no_data' ? tr('现在读不到舵机电压')
@@ -135,6 +154,18 @@ export function BatterySettings({ link, st }) {
     </div>
 
     <div class="row">
+      <span class="k">满电锚点</span>
+      <div class="cal">
+        ${anchor
+          ? html`<button class="btn" type="button" disabled=${busy} onClick=${() => batteryAct('anchor_clear')}>撤销满电锚点</button>`
+          : html`<button class="btn" type="button" disabled=${busy || bench} onClick=${() => batteryAct('anchor_set')}>刚充满电（充电器判满）</button>`}
+      </div>
+      <div class="note">${anchor
+        ? tr`已声明：当时卸力读数 ${f2(anchor.volts)} V（通用表约 ${Math.round(anchor.table_pct ?? 0)}%），之后查表电量加 ${anchor.offset_pct} 个百分点（最多 100%）。只对当前这块电池有效；换电池或放空后请撤销。`
+        : tr('未声明：按通用表查，不把 8.1 V 之类的读数自动当满电。只有你明确点了上面的按钮、卸力静置满 30 秒，才记下当时读数并把那一刻按 100% 起算；随时可撤销')}</div>
+    </div>
+
+    <div class="row">
       <span class="k">提示音</span>
       <label style="font-size:14px"><input type="checkbox" checked=${!muted}
         onChange=${(e) => { const m = !e.target.checked; setMuted(m); saveMute(m); }} /> 过红线、电压很低时响一声</label>
@@ -145,6 +176,19 @@ export function BatterySettings({ link, st }) {
       <button class="btn primary" type="button" disabled=${!dirty || busy} onClick=${() => save(form)}>保存</button>
       <button class="btn" type="button" disabled=${busy} onClick=${() => { setForm({ ...data.defaults }); setMsg(null); }}>恢复默认</button>
       ${msg ? html`<span class=${'msg ' + msg.kind}>${tr(msg.text)}</span>` : null}
+    </div>
+
+    <div class="sect" aria-label="舵机总线能耗">
+      <h2>舵机总线能耗</h2>
+      ${energy && energy.available ? html`
+        <div class="now num">实时 ${f2(energy.w)} W · 本次会话 ${wh(energy.wh)} · 平均 ${f2(energy.avg_w)} W</div>
+        <div class="note">只算舵机总线：电池电压 × 15 颗舵机电流和（主程序的 servo_w）；不含主板、摄像头等其他用电，不是整机续航。开着网页主程序才推状态，采样中断的时段不算进去。
+          ${energy.gaps ? tr`已中断 ${energy.gaps} 次，缺 ${energy.missing_s} 秒，累计偏低。` : tr('本次采样连续。')}</div>
+        <div class="cal"><button class="btn" type="button" disabled=${busy} onClick=${() => batteryAct('energy_reset')}>清零本次统计</button></div>`
+      : energy && energy.session > 1 ? html`
+        <div class="now">本次统计已清零，等待带功率遥测的新帧……</div>
+        <div class="note">只统计舵机总线，不含主板、摄像头等其他用电，不是整机续航。主程序再次上报舵机总线功率后从 0 重新累计；断流或不带功率的帧不计入。</div>`
+      : html`<div class="now">主程序还没上报舵机总线功率（需要带 robot.state.power 的新版 robotd，开着网页时才推送）。这里只统计舵机总线，不含主板、摄像头等其他用电，不是整机续航。</div>`}
     </div>
 
     <ul class="tips">

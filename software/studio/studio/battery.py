@@ -300,6 +300,92 @@ def settings_changes(old, new):
     return "；".join(parts)
 
 
+# ---------------- 满电锚点（用户声明，不是自动检测） ----------------
+
+ANCHOR_FILE = "battery-anchor.json"
+
+
+def anchor_path(state_dir):
+    return os.path.join(state_dir or ".", ANCHOR_FILE)
+
+
+def _clean_anchor(a):
+    """满电锚点只能是用户明确声明的：{offset_pct, volts, table_pct, cal_offset_v, at}。不合法回 None。"""
+    if not isinstance(a, dict):
+        return None
+    off = a.get("offset_pct")
+    if not _num(off) or not 0 <= float(off) <= 100:
+        return None
+    out = {"offset_pct": round(float(off), 1)}
+    if _num(a.get("volts")):
+        out["volts"] = round(float(a["volts"]), 2)
+    if _num(a.get("table_pct")):
+        out["table_pct"] = round(float(a["table_pct"]), 1)
+    if _num(a.get("cal_offset_v")):
+        out["cal_offset_v"] = round(float(a["cal_offset_v"]), 2)
+    if _num(a.get("at")):
+        out["at"] = int(a["at"])
+    return out
+
+
+def load_anchor(state_dir):
+    """读满电锚点。没有文件或内容不对 = 没有声明（绝不自动补一个）。"""
+    if not state_dir:
+        return None
+    try:
+        with open(anchor_path(state_dir), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return _clean_anchor(data)
+
+
+def save_anchor(state_dir, anchor):
+    """原子保存满电锚点；写不进去抛 SettingsError。"""
+    good = _clean_anchor(anchor)
+    if good is None or not state_dir:
+        raise SettingsError("满电锚点不合法或没配 state 目录，存不了")
+    os.makedirs(state_dir, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".battery-anchor-", dir=state_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(good, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, anchor_path(state_dir))
+    except OSError as e:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise SettingsError(f"满电锚点存不进去：{type(e).__name__}: {e}") from None
+    return good
+
+
+def clear_anchor(state_dir):
+    """撤销满电锚点：删文件。没有文件不算错。"""
+    try:
+        os.unlink(anchor_path(state_dir))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise SettingsError(f"满电锚点撤不掉：{type(e).__name__}: {e}") from None
+
+
+def anchor_offset(anchor, cal_offset_v):
+    """当前校准下锚点对应的百分点偏移。
+
+    锚点记的是「那一刻的原始读数就是满电」；校准改变后，同一原始读数在当前查表口径下
+    仍应对应 100%，所以偏移随校准重新换算。未改校准时保留声明时记下的原值。
+    """
+    if not isinstance(anchor, dict):
+        return 0.0
+    volts, stored_cal = anchor.get("volts"), anchor.get("cal_offset_v")
+    if _num(volts) and _num(stored_cal) and _num(cal_offset_v) and abs(float(stored_cal) - float(cal_offset_v)) > 1e-9:
+        base = soc_from_pack(float(volts) + float(cal_offset_v))
+        if base is not None:
+            return max(0.0, 100.0 - base)
+    return float(anchor.get("offset_pct", 0.0))
+
+
 # ---------------- 估算器 ----------------
 
 class _Latch:
@@ -344,6 +430,7 @@ class Estimator:
 
     def __init__(self, settings=None):
         self.settings = dict(DEFAULTS)
+        self.anchor = None          # 用户声明的满电锚点（None = 按通用表，不自动声明）
         if settings:
             self.set_settings(settings)
         self._ref_pct = None        # 重新起步前最后显示的电量（只在内存里）：判「换了电池或充过电」
@@ -378,6 +465,20 @@ class Estimator:
         if errors:
             raise SettingsError("；".join(errors))
         self.settings = good
+
+    def set_anchor(self, anchor):
+        """满电锚点只由用户声明（declare_full）或撤销（None）；不合法当没有声明。"""
+        self.anchor = _clean_anchor(anchor) if anchor is not None else None
+
+    def _pct(self, vv):
+        """查表电量 + 满电锚点（只抬高显示百分点，最多 100%；不改电压与负载线）。"""
+        p = soc_from_pack(vv)
+        if p is not None and self.anchor:
+            p = min(100.0, max(0.0, p + self._anchor_offset()))
+        return p
+
+    def _anchor_offset(self):
+        return anchor_offset(self.anchor, self.off) if self.anchor else 0.0
 
     @property
     def off(self):
@@ -474,14 +575,16 @@ class Estimator:
             self.mode, self.shown, self.est = "estimating", None, None
         else:
             if self.calm:
-                t, v, c = max(self.calm, key=lambda x: x[1])
+                # 卸力静置的轻松段优先于任何带载读数（站着 / 坐着也是带载）；没有静置段才用带载段。
+                rests = [pt for pt in self.calm if pt[2] == "rest"]
+                t, v, c = max(rests or self.calm, key=lambda x: x[1])
                 vv = v + self.off
-                self.mode, self.est = "calm", (soc_from_pack(vv), vv, "calm", c, t)
+                self.mode, self.est = "calm", (self._pct(vv), vv, "calm", c, t)
             else:
                 win = [x for t, x, _ in self.samples if now - t <= LOAD_ROUGH_S]
                 if win:
                     vv = _median(win) + self.off
-                    self.mode, self.est = "load_rough", (soc_from_pack(vv), vv, "load", None, now)
+                    self.mode, self.est = "load_rough", (self._pct(vv), vv, "load", None, now)
             if self.est is not None:
                 pct = self.est[0]
                 if self.shown is None or prev_mode != self.mode or abs(pct - self.shown) >= DEADBAND_PCT:
@@ -530,8 +633,11 @@ class Estimator:
         pct, vv, kind, c, _ = self.est
         if not self.started_logged:
             self.started_logged = True
+            hint = f"按 2S 通用电压查表估的，不是实测电量；误差约 ±15%；读数校准 {self.off:+.2f} V"
+            if self.anchor:
+                hint += f"；已套用满电锚点 +{self._anchor_offset():.1f} 个百分点（手动声明）"
             events.append(_ev("info", f"电量估算起步：{self._basis_short()} → 约 {int(round(pct))}%",
-                              hint=f"查表估的，误差约 ±15%；读数校准 {self.off:+.2f} V", ctx=self._ctx()))
+                              hint=hint, ctx=self._ctx()))
         ref = self._ref_pct
         if ref is not None and kind == "calm":
             if pct - ref >= JUMP_PCT:
@@ -560,12 +666,15 @@ class Estimator:
             return "还没有读数"
         _, vv, kind, c, _ = self.est
         if kind == "calm":
-            return f"{'卸力' if c == 'rest' else '站着 / 坐着'}时 {vv:.2f} V"
+            if c == "rest":
+                return f"卸力时 {vv:.2f} V"
+            return f"站着 / 坐着带载时 {vv:.2f} V（粗估，偏低）"
         return f"走路中 {vv:.2f} V（负载电压，偏低）"
 
     def _ctx(self):
         return {"mode": self.mode, "pct": self.shown, "cls": self.current_cls(), "source": self.source,
                 "basis_v": round(self.est[1], 3) if self.est else None, "cal": self.off,
+                "anchor_pct": round(self._anchor_offset(), 1),
                 "calm_points": len(self.calm), "samples": len(self.samples)}
 
     def view(self, now, rd=None, names=None, shutdown=None):
@@ -581,7 +690,8 @@ class Estimator:
         if self.est is not None:
             pct, vv, kind, c, t = self.est
             basis = {"kind": kind, "cls": c, "volts": round(vv, 2), "cell": round(vv / CELLS, 3),
-                     "age_s": round(max(0.0, now - t)), "pct": round(pct, 1)}
+                     "age_s": round(max(0.0, now - t)), "pct": round(pct, 1),
+                     "rough": kind != "calm" or c != "rest"}
         why = {
             "no_data": "读不到电压",
             "estimating": "估算中，刚开始读",
@@ -603,6 +713,9 @@ class Estimator:
             "cls": cls,
             "why": why,
             "basis": basis,
+            "rough": bool(basis is not None and (basis["rough"] or cls != "rest")),
+            "anchor": dict(self.anchor, offset_pct=round(self._anchor_offset(), 1)) if self.anchor else None,
+            "anchor_pct": round(self._anchor_offset(), 1),
             "rd_volts": round(rd_v, 2) if rd_v is not None else None,
             "rd_pct": round(rd_pct) if rd_pct is not None else None,
             "spread": self._spread(names),
@@ -649,11 +762,23 @@ class Estimator:
                     lines.append(f"最近 5 分钟最轻松的那会儿（{CLS_CN.get(c, c)}，{when}）：{vv:.2f} V"
                                  f"（15 颗去掉最高最低各 3 颗的平均，{cal}）→ 每芯 {vv / CELLS:.2f} V → 约 {pct:.0f}%")
                 if c == "light":
-                    lines.append("站着、坐着时舵机在用电，电压比卸力低一点，所以这个数偏低一点；卸力静置 30 秒以上最准")
+                    lines.append("站着、坐着时舵机在用电，这是带载粗估（电压比卸力低，偏低）；卸力静置 30 秒以上最准")
+                elif c == "rest":
+                    lines.append("有卸力静置段时优先用静置读数，任何带载读数都不会盖过它")
+                    if cls != "rest":
+                        lines.append("现在不是确认的卸力静置：电量仍沿用卸力静置基线，不按当前带载电压重算；"
+                                     "当前按带载粗估呈现，卸力静置 30 秒以上最准")
             else:
                 lines.append(f"最近 5 分钟一直没停下来：按走路时的电压 {vv:.2f} V（{cal}）粗估约 {pct:.0f}%。"
                              "走路会把电压拉低，所以偏低；停下站一会儿（30 秒）就会按站着的电压重估")
             lines.append("2S 锂电通用查表，误差约 ±15%，没校准时偏保守（报得比实际低）")
+            lines.append("这个 ±15% 是通用表相对实容的经验值，不是这块电池的实测误差；只有卸力静置读数最接近真实电量，带载数一律只是粗估")
+            if self.anchor:
+                a = self.anchor
+                vt = (f"（当时卸力读数 {a['volts']:.2f} V，通用表约 {a['table_pct']:.0f}%）"
+                      if "volts" in a and "table_pct" in a else "")
+                lines.append(f"满电锚点 +{a['offset_pct']:.1f} 个百分点{vt}：你声明刚充满电后，查表结果加这个偏移（最多 100%）；"
+                             "只对当前这块电池有效，换电池或放空后请撤销，也可随时点撤销")
         if v10 is not None and self.mode != "no_data":
             lines.append(f"现在：{v10:.2f} V（{CLS_CN.get(cls, '状态不明')}）")
         if self.mode in ("calm", "load_rough"):
@@ -675,18 +800,22 @@ class Estimator:
 
     # ---- 校准 ----
 
+    def _rest_raw(self, now):
+        """卸力静置满 CALM_S 秒 → 最近那段原始读数的中位；不够回 None。读表校准、满电锚点共用这一个口径。"""
+        win = [(x, c) for t, x, c in self.samples if now - t <= CALM_S]
+        rest_long = (self.run_start is not None and now - self.run_start >= CALM_S
+                     and len(win) >= CALM_S // 2 and all(c == "rest" for _, c in win))
+        return _median([x for x, _ in win]) if rest_long else None
+
     def calibrate(self, now, measured_v):
         """「我量了电池电压」：只在卸力静置满 30 秒时收（B-R11）。回 {ok, offset, confirm, reason}；
         offset 是新的读数校准（电池端 − 舵机读数），调用方确认后再存进设置。差超过 ±0.3 V 要用户再确认一次。"""
         if not _num(measured_v) or not 6.0 <= measured_v <= 9.0:
             return {"ok": False, "offset": None, "confirm": False, "reason": "量到的电压要在 6.0–9.0 V 之间：看看是不是量错了、表笔接反了"}
-        win = [(x, c) for t, x, c in self.samples if now - t <= CALM_S]
-        rest_long = (self.run_start is not None and now - self.run_start >= CALM_S
-                     and len(win) >= CALM_S // 2 and all(c == "rest" for _, c in win))
-        if not rest_long:
+        raw = self._rest_raw(now)
+        if raw is None:
             return {"ok": False, "offset": None, "confirm": False,
                     "reason": f"要先卸力静置 {CALM_S} 秒以上再量（静置时电压最稳）"}
-        raw = _median([x for x, _ in win])
         off = round(measured_v - raw, 2)
         lo, hi = RANGES["cal_offset_v"]
         if not lo <= off <= hi:
@@ -696,6 +825,28 @@ class Estimator:
         why = (f"舵机读数 {raw:.2f} V，你量的 {measured_v:.2f} V，差 {off:+.2f} V"
                + ("；差得有点多，确认是在 HAT 的电池输入端量的吗？" if confirm else ""))
         return {"ok": True, "offset": off, "confirm": confirm, "reason": why, "servo_v": round(raw, 3)}
+
+    def declare_full(self, now, declared_at=None):
+        """用户点「刚充满电（充电器判满）」：只在卸力静置满 CALM_S 秒时收，记下当时读数与要加的百分点。
+        不调用就不生效（读数到 8.2 V 也不会自动声明）；可撤销。回 {ok, reason, anchor}。"""
+        if self.settings["preset"] == "bench":
+            return {"ok": False, "reason": "台架电源没有电池，不用声明满电", "anchor": None}
+        raw = self._rest_raw(now)
+        if raw is None:
+            return {"ok": False, "reason": f"要先卸力静置 {CALM_S} 秒以上再声明满电（静置电压才作数）", "anchor": None}
+        vv = raw + self.off
+        base = soc_from_pack(vv)
+        offset = round(max(0.0, 100.0 - base), 1)
+        anchor = {"offset_pct": offset, "volts": round(raw, 2), "table_pct": round(base, 1),
+                  "cal_offset_v": round(self.off, 2)}
+        if declared_at is not None:
+            anchor["at"] = int(declared_at)
+        if offset > 0:
+            reason = (f"已记下满电锚点：卸力读数 {raw:.2f} V（通用表约 {base:.0f}%）；"
+                      f"之后电量显示加 {offset:.1f} 个百分点（最多 100%），可随时撤销")
+        else:
+            reason = f"通用表在卸力读数 {raw:.2f} V 上已经是 100%，不需要偏移；满电锚点已记下"
+        return {"ok": True, "reason": reason, "anchor": anchor}
 
 
 # ---------------- 给待办和日志 ----------------

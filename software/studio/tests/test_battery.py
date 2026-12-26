@@ -608,5 +608,117 @@ class ReplayTest(unittest.TestCase):
         self.assertGreaterEqual(min(p for t, p in shown.items() if t >= 60), 80)
 
 
+class AccuracyContractTest(unittest.TestCase):
+    """#2 Q1 甲 + 丙：软件侧四条可验证行为与呈现。"""
+
+    def test_static_ten_minutes_fluctuation_at_most_2pp(self):
+        import random
+        e = B.Estimator()
+        rnd = random.Random(7)
+        shown = []
+        for i in range(630):                                   # 30 秒起步 + 10 分钟静止
+            v = 7.62 + rnd.uniform(-0.03, 0.03)
+            e.feed(float(i), flat(v), None, "rest", key=i)
+            if i >= 30:
+                shown.append(e.shown)
+        self.assertTrue(all(p is not None for p in shown))
+        self.assertLessEqual(max(shown) - min(shown), 2)
+
+    def test_rest_segment_beats_loaded_segment_even_if_loaded_reads_higher(self):
+        e = B.Estimator()
+        t, _ = run(e, hold(7.52, "rest", 40))
+        rest_shown = e.shown
+        self.assertAlmostEqual(rest_shown, round(B.soc_from_pack(7.52)), delta=1)
+        t, _ = run(e, hold(7.70, "light", 60), t0=t + 1)
+        v = e.view(t)
+        self.assertEqual(e.shown, rest_shown)                 # 5 分钟窗口里还有静置段：带载读数不能盖过
+        self.assertEqual(v["basis"]["cls"], "rest")
+        self.assertEqual(v["cls"], "light")                    # 有静置基线，但舵机此刻在带载
+        self.assertTrue(v["rough"])                            # 呈现必须标粗估，不能冒充静置读数
+        self.assertIn("带载粗估", "\n".join(v["detail"]))
+        t, _ = run(e, hold(7.70, "light", 260), t0=t + 1)     # 静置段过了 5 分钟窗口才轮到带载段
+        v = e.view(t)
+        self.assertEqual(v["mode"], "calm")
+        self.assertEqual(v["basis"]["cls"], "light")
+        self.assertTrue(v["rough"])
+        self.assertIn("粗估", "\n".join(v["detail"]))
+
+    def test_loaded_estimates_always_marked_rough(self):
+        e = B.Estimator()
+        t, _ = run(e, hold(7.52, "light", 40))
+        v = e.view(t)
+        self.assertEqual(v["mode"], "calm")
+        self.assertTrue(v["rough"])
+        self.assertIn("带载粗估", "\n".join(v["detail"]))
+        self.assertIn("粗估", e._basis_short())
+        e2 = B.Estimator()
+        t2, _ = run(e2, hold(7.40, "heavy", 40))
+        self.assertTrue(e2.view(t2)["rough"])
+
+
+class AnchorTest(unittest.TestCase):
+    def test_no_anchor_by_default_and_high_voltage_does_not_declare(self):
+        e = B.Estimator()
+        t, _ = run(e, hold(8.16, "rest", 40))                 # 读数高也不静默当满电
+        self.assertIsNone(e.view(t)["anchor"])
+        self.assertEqual(e.view(t)["anchor_pct"], 0)
+
+    def test_requires_rest_and_declares_offset_from_reading(self):
+        e = B.Estimator()
+        t, _ = run(e, hold(8.00, "rest", 20))
+        self.assertFalse(e.declare_full(t)["ok"])             # 还没静置满 30 秒
+        t, _ = run(e, hold(8.00, "rest", 20), t0=t + 1)
+        r = e.declare_full(t)
+        self.assertTrue(r["ok"], r)
+        base = B.soc_from_pack(8.00)
+        self.assertAlmostEqual(r["anchor"]["volts"], 8.00, places=2)
+        self.assertAlmostEqual(r["anchor"]["table_pct"], round(base, 1), places=1)
+        self.assertAlmostEqual(r["anchor"]["offset_pct"], round(100 - base, 1), places=1)
+        self.assertAlmostEqual(r["anchor"]["offset_pct"], 23.0, delta=0.2)   # 8.00 V → 77% → +23
+        e.set_anchor(r["anchor"])
+        t, _ = run(e, hold(8.00, "rest", 3), t0=t + 1)
+        v = e.view(t)
+        self.assertEqual(e.shown, 100)
+        self.assertEqual(v["anchor_pct"], r["anchor"]["offset_pct"])
+        self.assertIn("满电锚点", "\n".join(v["detail"]))
+        t, _ = run(e, hold(7.60, "rest", 330), t0=t + 1)      # 中途掉压：固定百分点，最多 100
+        v = e.view(t)
+        self.assertEqual(v["pct"], round(min(100.0, B.soc_from_pack(7.60) + r["anchor"]["offset_pct"])))
+        e.set_anchor(None)                                    # 撤销：回到通用表
+        t, _ = run(e, hold(7.60, "rest", 3), t0=t + 1)
+        self.assertEqual(e.shown, round(B.soc_from_pack(7.60)))
+        self.assertIsNone(e.view(t)["anchor"])
+        self.assertEqual(e.view(t)["anchor_pct"], 0)
+
+    def test_loaded_readings_do_not_qualify(self):
+        e = B.Estimator()
+        t, _ = run(e, hold(8.00, "light", 40))
+        self.assertFalse(e.declare_full(t)["ok"])
+        self.assertIn("卸力静置", e.declare_full(t)["reason"])
+
+    def test_recalibration_keeps_anchor_reading_at_full_without_edit_anchor_file(self):
+        e = B.Estimator()
+        t, _ = run(e, hold(8.00, "rest", 40))
+        declared = e.declare_full(t)
+        self.assertTrue(declared["ok"], declared)
+        e.set_anchor(declared["anchor"])
+        old_offset = e.anchor["offset_pct"]
+        uncal = dict(e.settings)
+        e.set_settings({**uncal, "cal_offset_v": -0.10})       # 只改读数校准，锚点原始记录不动
+        self.assertEqual(e.anchor["offset_pct"], old_offset)
+        expected = 100.0 - B.soc_from_pack(7.90)
+        self.assertGreater(expected, old_offset)              # 表压变低：有效偏移要抬高
+        self.assertLess(B.soc_from_pack(7.90) + old_offset, 100)   # 沿用旧偏移只有 93%，掉出 100%
+        t, _ = run(e, hold(8.00, "rest", 3), t0=t + 1)
+        v = e.view(t)
+        self.assertEqual(v["pct"], 100)                        # 同一格电池的满电声明仍然满电
+        self.assertAlmostEqual(v["anchor_pct"], expected, delta=0.15)
+        self.assertAlmostEqual(v["anchor"]["offset_pct"], expected, delta=0.15)
+        e.set_settings(uncal)                                 # 校准改回来：有效偏移也回到原值
+        t, _ = run(e, hold(8.00, "rest", 3), t0=t + 1)
+        self.assertEqual(e.view(t)["pct"], 100)
+        self.assertAlmostEqual(e.view(t)["anchor_pct"], old_offset, places=1)
+
+
 if __name__ == "__main__":
     unittest.main()
