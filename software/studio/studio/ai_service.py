@@ -8,6 +8,7 @@ from .ai_client import CompatibleClient, RequestControl, validate_messages
 from .ai_connections import Connections, AiError
 from .tts import TtsService
 from .ai_tools import RobotTools
+from .intent_router import decide_route
 from .speech_motion import SpeechMotion
 
 
@@ -128,10 +129,15 @@ class AiService:
             if turn_generation != self.turn_generation:
                 raise AiError('cancelled','本轮已取消')
             calls=[]
+        # 中文口令先过本地 L1+L2 规则表：命中即用规则结果（参数确定，不经模型猜），
+        # 规则明确做不到或组合句超过 3 段则不动作；规则未覆盖才保留云端模型给的调用。
+        text=messages[-1]['content'].strip()
+        route=decide_route(text)
+        if route.applied:
+            calls=route.calls
         # A requested full turn must use IMU feedback. Only correct an actual
         # movement call; a text-only reply never authorizes motion by itself.
-        text=messages[-1]['content'].strip()
-        if (len(calls)==1 and calls[0]['function']['name'] in ('duck_move','duck_step')
+        elif (len(calls)==1 and calls[0]['function']['name'] in ('duck_move','duck_step')
                 and re.fullmatch(r'(?:请)?(?:鸭子|小鸭子|你)?(?:给我|帮我|再)?(?:原地)?(?:向左|向右|往左|往右|左|右)?转(?:一圈|个圈|圈|360度)[。！!]?',text)):
             calls=[{'function':{'name':'duck_spin','arguments':json.dumps({'direction':'right' if '右' in text else 'left'})}}]
         if turn_generation != self.turn_generation or getattr(self.tools.pad,'_relax_at',0)>relax_marker:
